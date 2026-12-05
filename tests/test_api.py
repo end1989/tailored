@@ -85,10 +85,30 @@ def client(tmp_path, monkeypatch):
     return test_client
 
 
-def make_profile(client) -> int:
+MASTER_PROFILE = {
+    "summary_notes": "Backend engineer.",
+    "experiences": [{
+        "company": "Meridian Analytics", "title": "Senior Software Engineer",
+        "start": "2021-03", "end": None, "location": "Remote",
+        "bullets": [{"text": "Built APIs", "tags": ["python"]}],
+    }],
+    "projects": [], "skills": [], "education": [], "certifications": [], "extras": [],
+}
+
+
+def make_profile(client, master: bool = True) -> int:
+    """A person whose Master Profile VALID_RESUME passes the truthfulness guard
+    against; `master=False` leaves the profile empty."""
     resp = client.post("/api/profiles", json={"name": "Avery Kim", "contact": CONTACT})
     assert resp.status_code == 200, resp.text
-    return resp.json()["id"]
+    pid = resp.json()["id"]
+    if master:
+        saved = client.put(
+            f"/api/profiles/{pid}",
+            json={"name": "Avery Kim", "master_profile": MASTER_PROFILE},
+        )
+        assert saved.status_code == 200, saved.text
+    return pid
 
 
 def test_health(client):
@@ -100,7 +120,7 @@ def test_health(client):
 def test_profile_crud(client):
     assert client.get("/api/profiles").json() == []
 
-    pid = make_profile(client)
+    pid = make_profile(client, master=False)
     listing = client.get("/api/profiles").json()
     assert len(listing) == 1
     assert listing[0]["id"] == pid
@@ -461,7 +481,8 @@ def test_voice_notes_can_be_cleared(client):
 # --- Inline editing ----------------------------------------------------------
 #
 # The live preview is edited in place, so the preview endpoint has an edit
-# variant, and saving reports style-gate hits without ever refusing the write.
+# variant, and saving reports style-gate hits without refusing the write. The
+# truthfulness guard is the one thing a save is refused for.
 
 
 def _stub_export(client, monkeypatch, app_id):
@@ -543,6 +564,102 @@ def test_content_update_reports_style_violations_without_refusing(
     assert by_rule["banned phrase"]["path"] == ""
     assert by_rule["banned phrase"]["field"] == "Cover letter"
     assert by_rule["em dash"]["message"].startswith("Summary: em dash near ")
+
+
+def _recording_export(client, monkeypatch) -> list[int]:
+    calls: list[int] = []
+
+    def fake_export(application_id, *args, **kwargs):
+        calls.append(application_id)
+        return (
+            Path(client.app.state.settings.data_dir) / "exports" / str(application_id)
+        )
+
+    monkeypatch.setattr(render, "export_application", fake_export)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [("company", "Initech"), ("role", "Staff Engineer"),
+     ("start", "2019-01"), ("end", "2024-06")],
+)
+def test_content_update_refuses_a_fact_the_master_profile_lacks(
+    client, monkeypatch, field, value
+):
+    """The editor locks these fields, but the lock is markup. The endpoint is
+    the write path, so it runs the same guard as generation: nothing is saved
+    and nothing is exported."""
+    pid = make_profile(client)
+    app_id = make_application(client, pid)
+    exports = _recording_export(client, monkeypatch)
+    good = client.put(
+        f"/api/applications/{app_id}/content",
+        json={"resume": VALID_RESUME, "cover_letter_md": "Dear team,"},
+    )
+    assert good.status_code == 200, good.text
+    assert exports == [app_id]
+
+    forged = copy.deepcopy(VALID_RESUME)
+    forged["sections"][0]["items"][0][field] = value
+    resp = client.put(
+        f"/api/applications/{app_id}/content",
+        json={"resume": forged, "cover_letter_md": "Rewritten letter."},
+    )
+    assert resp.status_code == 422, resp.text
+    detail = resp.json()["detail"]
+    assert detail.startswith("Truthfulness check failed")
+    assert "does not match any master-profile experience" in detail
+
+    after = client.get(f"/api/applications/{app_id}").json()
+    assert after["resume"] == good.json()["resume"]
+    assert after["cover_letter_md"] == "Dear team,"  # the whole request is refused
+    assert exports == [app_id]  # no export of the refused document
+
+
+def test_content_update_refuses_invented_education_and_certifications(
+    client, monkeypatch
+):
+    pid = make_profile(client)
+    app_id = make_application(client, pid)
+    exports = _recording_export(client, monkeypatch)
+    forged = copy.deepcopy(VALID_RESUME)
+    forged["sections"] += [
+        {"type": "education", "title": "Education", "items": [
+            {"institution": "MIT", "credential": "PhD, Computer Science"}]},
+        {"type": "certifications", "title": "Certifications", "items": [
+            {"name": "AWS Solutions Architect"}]},
+    ]
+    resp = client.put(f"/api/applications/{app_id}/content", json={"resume": forged})
+    assert resp.status_code == 422, resp.text
+    detail = resp.json()["detail"]
+    assert "does not match any master-profile education entry" in detail
+    assert "does not match any master-profile certification" in detail
+    assert client.get(f"/api/applications/{app_id}").json()["resume"] is None
+    assert exports == []
+
+
+def test_saves_that_send_no_resume_are_not_checked(client, monkeypatch):
+    """The guard runs on a resume being written. A cover-letter save or a clean
+    sends none and cannot change a guarded fact, so a Master Profile edited
+    after generation does not lock the person out of their cover letter."""
+    pid = make_profile(client)
+    app_id = make_application(client, pid)
+    _recording_export(client, monkeypatch)
+    client.put(f"/api/applications/{app_id}/content", json={"resume": VALID_RESUME})
+
+    drifted = copy.deepcopy(MASTER_PROFILE)
+    drifted["experiences"][0]["title"] = "Principal Engineer"
+    client.put(
+        f"/api/profiles/{pid}", json={"name": "Avery Kim", "master_profile": drifted}
+    )
+
+    cover = client.put(
+        f"/api/applications/{app_id}/content", json={"cover_letter_md": "Dear team,"}
+    )
+    assert cover.status_code == 200, cover.text
+    clean = client.put(f"/api/applications/{app_id}/content", json={"clean": True})
+    assert clean.status_code == 200, clean.text
 
 
 def test_content_update_reports_no_violations_for_clean_text(client, monkeypatch):

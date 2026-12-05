@@ -26,6 +26,7 @@ from ..models import (
     _utcnow,
     get_contact,
     get_findings,
+    get_master_profile,
     get_parsed,
     get_resume,
     set_resume,
@@ -36,6 +37,7 @@ from ..services.person_settings import settings_for
 from ..services.removal import delete_application_rows
 from ..services.render import TEMPLATES
 from ..services.style import clean_mechanical, style_report
+from ..services.tailor import verify_truthfulness
 
 router = APIRouter()
 
@@ -591,6 +593,26 @@ def update_content(
             raise HTTPException(
                 status_code=422, detail=f"invalid resume document: {exc}"
             ) from exc
+        # The editor locks the guarded fields, but that lock is markup in the
+        # browser. This is the write path, so the guard runs here as it does
+        # for the pipeline and MCP, before anything is saved or exported.
+        profile = session.get(Profile, app_row.profile_id)
+        if profile is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"application {application_id} is missing its profile",
+            )
+        violations = verify_truthfulness(resume_doc, get_master_profile(profile))
+        if violations:
+            raise HTTPException(
+                status_code=422,
+                detail="Truthfulness check failed:\n- "
+                + "\n- ".join(violations)
+                + "\nEmployers, titles, dates, degrees and certifications come "
+                "from the Master Profile and cannot be changed by a hand edit. "
+                "If the Master Profile changed after this resume was generated, "
+                "regenerate it.",
+            )
         set_resume(app_row, resume_doc)
     if body.cover_letter_md is not None:
         app_row.cover_letter_md = body.cover_letter_md

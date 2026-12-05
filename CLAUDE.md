@@ -49,7 +49,7 @@ No linter/formatter is configured (no ruff/black/eslint config); match the surro
 
 ### Two intelligences, one gated write path
 
-Everything converges on `verify_truthfulness()` in `backend/app/services/tailor.py`, then `check_style()` in `backend/app/services/style.py` (the voice contract: em dashes, emoji, curly quotes, ellipsis, invisible characters, a short banned-phrase list; ban list is a module constant, hard-fail only what has near-zero legitimate resume use), followed by `render.export_application()`. The pipeline retries tailoring once on a style failure with the violations as feedback; the MCP path returns the list for the agent to correct. Two callers feed it:
+Everything converges on `verify_truthfulness()` in `backend/app/services/tailor.py`, then `check_style()` in `backend/app/services/style.py` (the voice contract: em dashes, emoji, curly quotes, ellipsis, invisible characters, a short banned-phrase list; ban list is a module constant, hard-fail only what has near-zero legitimate resume use), followed by `render.export_application()`. The pipeline retries tailoring once on a style failure with the violations as feedback; the MCP path returns the list for the agent to correct. Two callers feed it (a third writer, the hand-edit endpoint `PUT /content`, runs the truthfulness guard but only reports on style; see Inline editing):
 
 1. **Built-in pipeline** (`backend/app/services/pipeline.py`) — synchronous stage machine run via FastAPI `BackgroundTasks` from `api/applications.py`: `queued → fetching → researching → tailoring → rendering → ready`, with `needs_paste` (fetch failed; user pastes text) and `error` as off-ramps. Every transition is committed immediately (`_set_status`) so the polling UI sees progress. Entry points: `process_application`, `resume_after_paste`, `regenerate_application` (bumps `version`, snapshots to `ApplicationVersion`).
 2. **MCP mode** (`backend/mcp_server.py` → `backend/mcp_ops.py`) — an external agent (Claude Code, Codex, …) does fetch/parse/research/tailor itself and writes back through 14 tools; no API key involved. `mcp_server.py` is a thin `MCPServer` wrapper (mcp 2.x; `FastMCP` was removed in mcp 2.0): every tool body is offloaded with `anyio.to_thread.run_sync` because export rendering uses Playwright's *sync* API, which refuses to run on a live asyncio loop. All logic lives in `mcp_ops.py` as plain sync functions taking an explicit `engine` (and `data_dir`), raising `McpOpsError` whose message is the agent-facing error. `get_workflow_guide()` is the agent's contract — its JSON schemas are generated from the Pydantic models via `strict_schema`, but the prose and `_WORKED_EXAMPLE` are hand-written, so update them when schemas or tool order change. MCP never follows the web app's person picker: every tool that works on a person takes an explicit `profile_id`, and `get_master_profile()` without one still errors when several people exist. `get_master_profile` also returns `inbox_url` (`services/inbox.py`), and the guide's CANDIDATE'S INBOX section, after WRITING VOICE, tells the agent to open that URL in the user's browser, confirm the mailbox address on the page is the candidate's contact email before reading anything, stop at a sign-in page, and never pick an account by position or sign in on the user's behalf.
@@ -100,8 +100,12 @@ byte-identical to golden copies of both body partials
 an exported file. `PUT /content` accepts `clean: true` (apply
 `style.clean_mechanical`) and always returns `style_violations` from
 `style.style_report` — the structured form of `check_style`, carrying the
-`data-edit-path` of each hit and whether it has a single correct fix. Hand
-edits are reported on, never blocked; the generated path still hard-fails.
+`data-edit-path` of each hit and whether it has a single correct fix. On
+style, hand edits are reported on, never blocked; the generated path still
+hard-fails. Truthfulness is different: `data-locked` is only markup, so
+`PUT /content` runs `verify_truthfulness` on any resume it is sent and
+refuses it with 422 before saving or exporting. A request without a resume
+(cover letter only, or `clean` alone) is not checked.
 
 ### Templates (`backend/templates/`)
 
