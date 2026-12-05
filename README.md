@@ -266,7 +266,10 @@ Open an application and the resume preview is the editor: click any line and
 type. It is the real template at real size, so what you change is what prints.
 The facts the truthfulness check guards - company, role, dates, institution,
 credential, certification name - are locked and carry a note saying they live
-in your Master Profile, which means a hand edit cannot break that contract. A
+in your Master Profile. Saving runs the same check as generation, so a hand
+edit cannot break that contract: a resume carrying a fact your Master Profile
+lacks is refused, with nothing saved or exported. If you changed the Master
+Profile after a resume was generated, regenerate it before editing it. A
 small x beside each bullet, entry and section removes it. The cover letter is
 edited the same way, in place, on its own tab.
 
